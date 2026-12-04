@@ -24,6 +24,23 @@ export function prettyValidity(v) {
   return s;
 }
 
+const DUR_RE = /(\d+\s*(?:hours?|hrs?|h|days?|d|weeks?|w|months?|years?|y))\s*$/i;
+
+// "legendwire 1 hours" -> { name: "legendwire", duration: "1 Hour" }. A validity that is already given wins.
+export function splitNameDuration(rawName, rawDuration = '') {
+  let name = String(rawName ?? '').trim().replace(/\s+/g, ' ');
+  let duration = prettyValidity(rawDuration);
+  for (let i = 0; i < 2; i++) {
+    const m = name.match(DUR_RE);
+    if (!m || m.index === 0) break;
+    const found = prettyValidity(m[1].replace(/\s+/g, ' '));
+    if (!duration) duration = found;
+    else if (found !== duration) break;
+    name = name.slice(0, m.index).replace(/[\s\-–:|]+$/, '').trim();
+  }
+  return { name, duration };
+}
+
 function normalizeOne(o) {
   if (!o || typeof o !== 'object') return null;
   const pid = first(o, ['product_id', 'id', 'pid', 'productId']);
@@ -31,7 +48,8 @@ function normalizeOne(o) {
   const validity = first(o, ['validity', 'duration', 'days', 'period', 'plan']);
   const cost = Number(String(first(o, ['cost', 'price', 'rate', 'amount']) ?? '').replace(/[^0-9.]/g, ''));
   if (pid === undefined || !name) return null;
-  return { pid: String(pid).trim(), name: String(name).trim(), duration: prettyValidity(validity), cost: Number.isFinite(cost) ? cost : 0 };
+  const sp = splitNameDuration(name, validity);
+  return { pid: String(pid).trim(), name: sp.name, duration: sp.duration, cost: Number.isFinite(cost) ? cost : 0 };
 }
 
 export function normalizeProductList(data) {
@@ -89,16 +107,24 @@ export async function fetchApiProducts() {
   throw err;
 }
 
-// Fallback: the text copied from the supplier dashboard table,
-// e.g. "102  ANGRY MOD ROOT  1 Day  $0.30  >_ Copy cURL"
+// Fallback: text copied from the supplier dashboard / your own list. One product per line, e.g.
+//   "102  ANGRY MOD ROOT  1 Day  $0.30  >_ Copy cURL"      (validity in its own column)
+//   "1 legendwire 1 hours"                                    (validity inside the name, no cost)
+//   "id = 2 legendwire 3 hours"
 export function parseProductsText(text) {
   const out = [];
   const seen = new Set();
-  const re = /^\s*(\d+)\s+(.+?)\s+(\d+\s*(?:hours?|hrs?|days?|weeks?|months?|years?)|lifetime|permanent)\s+\$?\s*([0-9]+(?:\.[0-9]+)?)/i;
-  for (const line of String(text || '').split(/\r?\n/)) {
-    const m = line.replace(/\t+/g, '  ').match(re);
+  for (let line of String(text || '').split(/\r?\n/)) {
+    line = line.replace(/>_?\s*copy\s*curl/i, '').replace(/\t+/g, '  ').trim();
+    const m = line.match(/^(?:id\s*[=:]\s*)?(\d+)\s*[-–,:|]?\s+(.+)$/i);
     if (!m) continue;
-    const p = { pid: m[1], name: m[2].trim().replace(/\s+/g, ' '), duration: prettyValidity(m[3].replace(/\s+/g, ' ')), cost: Number(m[4]) };
+    let rest = m[2].trim();
+    let cost = 0;
+    const c = rest.match(/\s+\$?\s*([0-9]+(?:\.[0-9]+)?)\s*\$?$/);
+    if (c && /\$/.test(rest.slice(c.index)) || (c && DUR_RE.test(rest.slice(0, c.index)))) { cost = Number(c[1]); rest = rest.slice(0, c.index).trim(); }
+    const sp = splitNameDuration(rest);
+    if (!sp.name || !sp.duration) continue;
+    const p = { pid: m[1], name: sp.name, duration: sp.duration, cost };
     const k = `${p.pid}|${p.duration}`;
     if (!seen.has(k)) { seen.add(k); out.push(p); }
   }

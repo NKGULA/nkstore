@@ -24,9 +24,10 @@ function extractKey(data) {
 }
 
 // Same signature as before so routes/purchase.js and routes/reseller-api.js keep working.
-// product.pid = the supplier's product id (e.g. 102). The validity is fixed by that id, so no duration is sent.
+// product.apiProductId = the supplier's product id (e.g. 102); older products without it fall back to product.pid.
+// The validity is fixed by that id, so no duration is sent.
 export async function fetchRealKey(sku, product, androidId = null) {
-  const productId = String(product?.pid ?? '').trim();
+  const productId = String(product?.apiProductId ?? product?.pid ?? '').trim();
   if (!productId) throw new Error('Product id (pid) missing for this product');
   const url = `${XETTRYX_URL()}/generate_key.php`;
   const headers = xettryxHeaders({ 'Content-Type': 'application/json' });
