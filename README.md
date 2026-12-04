@@ -25,7 +25,9 @@ Same names as before — Environment tab:
 |---|---|
 | `FIREBASE_SERVICE_ACCOUNT_JSON` | Everything — paste the whole JSON file content |
 | `ADMIN_SECRET` | Admin panel/endpoints |
-| `RESELLER_WORKER_URL` | Only once you fill in `fetchRealKey()` |
+| `XETTRYX_API_TOKEN` | **Required.** Supplier API token (sent as `X-API-Token`) |
+| `XETTRYX_API_URL` | Optional. Default `https://xettryxauth.alwaysdata.net/api/v1` |
+| `XETTRYX_PRODUCTS_PATH` | Optional. Product-list path if auto-detect fails (e.g. `products.php`) |
 | `WORKER_INTERNAL_SECRET` | Same |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Optional — purchase/top-up notifications |
 | `IMGBB_API_KEY` | Profile pictures — your key from https://api.imgbb.com/ (stays on the server, never sent to the browser) |
