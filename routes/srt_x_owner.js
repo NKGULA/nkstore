@@ -14,7 +14,7 @@ import admin from 'firebase-admin';
 import { notifyBalanceChange } from '../src/balanceAlerts.js';
 import { normDuration, apiLabel, API_DURATION_RE, findLabelConflict } from '../src/apiMatch.js';
 import { loadPidProducts } from '../src/resellerApiCatalog.js';
-import { fetchApiProducts, parseProductsText } from '../src/xettryxProducts.js';
+import { fetchApiProducts, parseProductsText, prettyValidity } from '../src/xettryxProducts.js';
 import { uploadImage } from '../src/imgbb.js';
 import { MAX_KEYS_PER_ADD, cleanKeys, addKeys, listKeys, removeKey, deleteAllKeys } from '../src/stockKeys.js';
 import { getApiSettings, setApiEnabled } from '../src/apiClients.js';
@@ -542,8 +542,8 @@ async function markExisting(items) {
 
 router.get('/products/api-fetch', asyncHandler(async (req, res) => {
   try {
-    const { products, source } = await fetchApiProducts();
-    res.json({ success: true, source, ...(await markExisting(products)) });
+    const { products, source, sample } = await fetchApiProducts();
+    res.json({ success: true, source, sample, ...(await markExisting(products)) });
   } catch (e) {
     console.error('[admin] api-fetch failed:', e.message, e.tried || '');
     res.status(502).json({ success: false, error: e.message, tried: e.tried || [] });
@@ -557,11 +557,9 @@ router.post('/products/api-parse', asyncHandler(async (req, res) => {
 }));
 
 router.post('/products/import-api', asyncHandler(async (req, res) => {
-  const image = String(req.body?.image || '').trim();
-  const tags = normalizeTags(req.body?.tags);
+  const defaultImage = String(req.body?.image || '').trim();
+  const defaultTags = normalizeTags(req.body?.tags);
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
-  if (!image) return res.status(400).json({ success: false, error: 'Image link is required' });
-  if (!tags.length) return res.status(400).json({ success: false, error: `Select at least one tag (${VALID_TAGS.join(', ')})` });
   if (!items.length) return res.status(400).json({ success: false, error: 'No products selected' });
   if (items.length > 200) return res.status(400).json({ success: false, error: 'Too many products in one go — import in batches of 200' });
 
@@ -585,11 +583,16 @@ router.post('/products/import-api', asyncHandler(async (req, res) => {
     const it = items[i] || {};
     const apiId = String(it.apiProductId ?? it.pid ?? '').trim();
     const row = String(it.name || '').trim();
-    const duration = String(it.duration || '').trim();
+    const duration = prettyValidity(String(it.duration || '').trim());
     const label = `${row} ${duration}`.trim();
+    // each product line can have its own image / tags; the shared ones are the fallback
+    const image = String(it.image || '').trim() || defaultImage;
+    const tags = normalizeTags(it.tags).length ? normalizeTags(it.tags) : defaultTags;
+    if (!image) return res.status(400).json({ success: false, error: `${row}: add an image link (for this product or the shared one)` });
+    if (!tags.length) return res.status(400).json({ success: false, error: `${row}: select at least one tag (${VALID_TAGS.join(', ')})` });
     if (!apiId) return res.status(400).json({ success: false, error: `${label || `Item #${i + 1}`}: supplier product id is missing` });
     if (!row) return res.status(400).json({ success: false, error: `Supplier id ${apiId}: product name is missing` });
-    if (!duration) return res.status(400).json({ success: false, error: `${row} (id ${apiId}): validity is missing — name it like "${row} 1 Day" or "${row} 3 Hours"` });
+    if (!duration) return res.status(400).json({ success: false, error: `${row} (id ${apiId}): validity is missing — type it in the Validity box (e.g. 1 Hour, 3 Days)` });
     if (!API_DURATION_RE.test(duration)) return res.status(400).json({ success: false, error: `${label} (id ${apiId}): validity may only use letters, numbers, spaces and _ . + -` });
     const price = Number(it.price);
     const priceReseller = it.priceReseller !== undefined && it.priceReseller !== '' && it.priceReseller !== null ? Number(it.priceReseller) : price;
