@@ -14,6 +14,7 @@ import admin from 'firebase-admin';
 import { notifyBalanceChange } from '../src/balanceAlerts.js';
 import { normDuration, apiLabel, API_DURATION_RE, findLabelConflict } from '../src/apiMatch.js';
 import { loadPidProducts } from '../src/resellerApiCatalog.js';
+import { fetchApiProducts, parseProductsText } from '../src/xettryxProducts.js';
 import { uploadImage } from '../src/imgbb.js';
 import { MAX_KEYS_PER_ADD, cleanKeys, addKeys, listKeys, removeKey, deleteAllKeys } from '../src/stockKeys.js';
 import { getApiSettings, setApiEnabled } from '../src/apiClients.js';
@@ -509,6 +510,89 @@ router.post('/products/create', asyncHandler(async (req, res) => {
   // src by SRT X CHEATS. Copy right SRT X CHEATS
   invalidateCustomProductCache();
   res.json({ success: true, row, products: created });
+}));
+
+// ---- Import products straight from the supplier API (Xettryx) -------------------------------------------
+// Marks which fetched products are already in the store (same pid + same duration label).
+async function markExisting(items) {
+  const snap = await db().collection('customProducts').get();
+  const have = new Set();
+  snap.forEach((d) => { const v = d.data(); have.add(`${String(v.pid ?? '').trim()}|${normDuration(apiLabel(v))}`); });
+  return items.map((p) => ({ ...p, exists: have.has(`${p.pid}|${normDuration(p.duration)}`) }));
+}
+
+router.get('/products/api-fetch', asyncHandler(async (req, res) => {
+  try {
+    const { products, source } = await fetchApiProducts();
+    res.json({ success: true, source, products: await markExisting(products) });
+  } catch (e) {
+    console.error('[admin] api-fetch failed:', e.message, e.tried || '');
+    res.status(502).json({ success: false, error: e.message, tried: e.tried || [] });
+  }
+}));
+
+router.post('/products/api-parse', asyncHandler(async (req, res) => {
+  const products = parseProductsText(String(req.body?.text || '').slice(0, 200_000));
+  if (!products.length) return res.status(400).json({ success: false, error: 'No products found — paste the table rows (ID, product, validity, cost).' });
+  res.json({ success: true, products: await markExisting(products) });
+}));
+
+router.post('/products/import-api', asyncHandler(async (req, res) => {
+  const image = String(req.body?.image || '').trim();
+  const tags = normalizeTags(req.body?.tags);
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!image) return res.status(400).json({ success: false, error: 'Image link is required' });
+  if (!tags.length) return res.status(400).json({ success: false, error: `Select at least one tag (${VALID_TAGS.join(', ')})` });
+  if (!items.length) return res.status(400).json({ success: false, error: 'No products selected' });
+  if (items.length > 200) return res.status(400).json({ success: false, error: 'Too many products in one go — import in batches of 200' });
+
+  let downloadLink;
+  try {
+    downloadLink = normalizeUrlField(req.body?.downloadLink, 'Download link', { maxLen: 500 });
+  } catch (e) {
+    if (e instanceof RuleError) return res.status(e.status).json({ success: false, error: e.message });
+    throw e;
+  }
+
+  const snap = await db().collection('customProducts').get();
+  const have = new Set();
+  snap.forEach((d) => { const v = d.data(); have.add(`${String(v.pid ?? '').trim()}|${normDuration(apiLabel(v))}`); });
+
+  const batch = db().batch();
+  const created = [];
+  const skipped = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i] || {};
+    const pid = String(it.pid ?? '').trim();
+    const row = String(it.name || '').trim();
+    const duration = String(it.duration || '').trim();
+    const apiDuration = duration && API_DURATION_RE.test(duration) ? duration : '';
+    const price = Number(it.price);
+    const priceReseller = it.priceReseller !== undefined && it.priceReseller !== '' && it.priceReseller !== null ? Number(it.priceReseller) : price;
+    const priceProReseller = it.priceProReseller !== undefined && it.priceProReseller !== '' && it.priceProReseller !== null ? Number(it.priceProReseller) : priceReseller;
+    const label = `${row} ${duration}`.trim();
+    if (!pid || !row || !duration) return res.status(400).json({ success: false, error: `Item #${i + 1}: pid, name and validity are required` });
+    if (!(price > 0) || !(priceReseller > 0) || !(priceProReseller > 0)) {
+      return res.status(400).json({ success: false, error: `${label} (pid ${pid}): enter a price greater than 0 (user, reseller and pro reseller)` });
+    }
+    const key = `${pid}|${normDuration(duration)}`;
+    if (have.has(key)) { skipped.push({ pid, name: row, duration, reason: 'already added' }); continue; }
+    have.add(key);
+
+    const sku = `custom_${pid}_${i + 1}_${Date.now().toString(36)}`;
+    const product = {
+      pid, row, name: label, duration, price, priceReseller, priceProReseller, image, tags, createdAt: Date.now(),
+      source: 'xettryx', ...(Number(it.cost) > 0 ? { apiCost: Number(it.cost) } : {}),
+      ...(apiDuration ? { apiDuration } : {}), ...(downloadLink ? { downloadLink } : {}),
+    };
+    batch.set(db().collection('customProducts').doc(sku), product);
+    created.push({ sku, ...product });
+  }
+  if (created.length) {
+    await batch.commit();
+    invalidateCustomProductCache();
+  }
+  res.json({ success: true, created: created.length, skipped, products: created });
 }));
 
 router.post('/products/:sku/edit', asyncHandler(async (req, res) => {
