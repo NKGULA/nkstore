@@ -353,7 +353,7 @@ router.get('/products', asyncHandler(async (req, res) => {
     // src by SRT X CHEATS. Copy right SRT X CHEATS
     const outOfStockMessage = outOfStock ? (p.outOfStockMessage || 'Out of stock — check back soon.') : null;
     return {
-      sku, pid: p.pid, row: p.row, name: p.name, duration: p.duration, image: p.image,
+      sku, pid: p.pid, apiProductId: p.apiProductId || '', row: p.row, name: p.name, duration: p.duration, image: p.image,
       price: p.price, priceReseller: CATALOG[sku] ? pr.price : (p.priceReseller ?? p.price),
       priceProReseller: CATALOG[sku] ? (CATALOG_PRO[sku]?.price ?? o?.priceProReseller ?? pr.price) : (p.priceProReseller ?? p.priceReseller ?? p.price),
       // src by SRT X CHEATS. Copy right SRT X CHEATS
@@ -513,18 +513,37 @@ router.post('/products/create', asyncHandler(async (req, res) => {
 }));
 
 // ---- Import products straight from the supplier API (Xettryx) -------------------------------------------
-// Marks which fetched products are already in the store (same pid + same duration label).
-async function markExisting(items) {
+// Store model: one product line (row) = ONE store pid (e.g. nk129) with many durations.
+// Each duration keeps the supplier's own product id in `apiProductId`, which is what is sent to generate_key.php.
+const rowKey = (n) => String(n || '').toLowerCase().replace(/\s+/g, '');
+
+async function importContext() {
   const snap = await db().collection('customProducts').get();
-  const have = new Set();
-  snap.forEach((d) => { const v = d.data(); have.add(`${String(v.pid ?? '').trim()}|${normDuration(apiLabel(v))}`); });
-  return items.map((p) => ({ ...p, exists: have.has(`${p.pid}|${normDuration(p.duration)}`) }));
+  const haveApiIds = new Set();      // supplier ids already in the store
+  const rowPids = {};                // row name -> store pid already used for it
+  let maxNk = 100;
+  snap.forEach((d) => {
+    const v = d.data();
+    haveApiIds.add(String(v.apiProductId ?? v.pid ?? '').trim());
+    if (v.row && v.pid && !rowPids[rowKey(v.row)]) rowPids[rowKey(v.row)] = String(v.pid);
+    const m = /^nk(\d+)$/i.exec(String(v.pid || ''));
+    if (m) maxNk = Math.max(maxNk, Number(m[1]));
+  });
+  return { haveApiIds, rowPids, nextNk: maxNk + 1 };
+}
+
+async function markExisting(items) {
+  const ctx = await importContext();
+  return {
+    products: items.map((p) => ({ ...p, exists: ctx.haveApiIds.has(String(p.pid)) })),
+    rowPids: ctx.rowPids, nextNk: ctx.nextNk,
+  };
 }
 
 router.get('/products/api-fetch', asyncHandler(async (req, res) => {
   try {
     const { products, source } = await fetchApiProducts();
-    res.json({ success: true, source, products: await markExisting(products) });
+    res.json({ success: true, source, ...(await markExisting(products)) });
   } catch (e) {
     console.error('[admin] api-fetch failed:', e.message, e.tried || '');
     res.status(502).json({ success: false, error: e.message, tried: e.tried || [] });
@@ -533,8 +552,8 @@ router.get('/products/api-fetch', asyncHandler(async (req, res) => {
 
 router.post('/products/api-parse', asyncHandler(async (req, res) => {
   const products = parseProductsText(String(req.body?.text || '').slice(0, 200_000));
-  if (!products.length) return res.status(400).json({ success: false, error: 'No products found — paste the table rows (ID, product, validity, cost).' });
-  res.json({ success: true, products: await markExisting(products) });
+  if (!products.length) return res.status(400).json({ success: false, error: 'No products found — one per line, e.g. "1 legendwire 1 hours" (id, name, validity).' });
+  res.json({ success: true, ...(await markExisting(products)) });
 }));
 
 router.post('/products/import-api', asyncHandler(async (req, res) => {
@@ -554,36 +573,53 @@ router.post('/products/import-api', asyncHandler(async (req, res) => {
     throw e;
   }
 
-  const snap = await db().collection('customProducts').get();
-  const have = new Set();
-  snap.forEach((d) => { const v = d.data(); have.add(`${String(v.pid ?? '').trim()}|${normDuration(apiLabel(v))}`); });
-
+  const ctx = await importContext();
+  const groupPid = {};   // rowKey -> store pid chosen for this import
+  let nextNk = ctx.nextNk;
+  const usedLabels = new Set();
   const batch = db().batch();
   const created = [];
   const skipped = [];
+
   for (let i = 0; i < items.length; i++) {
     const it = items[i] || {};
-    const pid = String(it.pid ?? '').trim();
+    const apiId = String(it.apiProductId ?? it.pid ?? '').trim();
     const row = String(it.name || '').trim();
     const duration = String(it.duration || '').trim();
-    const apiDuration = duration && API_DURATION_RE.test(duration) ? duration : '';
+    const label = `${row} ${duration}`.trim();
+    if (!apiId) return res.status(400).json({ success: false, error: `${label || `Item #${i + 1}`}: supplier product id is missing` });
+    if (!row) return res.status(400).json({ success: false, error: `Supplier id ${apiId}: product name is missing` });
+    if (!duration) return res.status(400).json({ success: false, error: `${row} (id ${apiId}): validity is missing — name it like "${row} 1 Day" or "${row} 3 Hours"` });
+    if (!API_DURATION_RE.test(duration)) return res.status(400).json({ success: false, error: `${label} (id ${apiId}): validity may only use letters, numbers, spaces and _ . + -` });
     const price = Number(it.price);
     const priceReseller = it.priceReseller !== undefined && it.priceReseller !== '' && it.priceReseller !== null ? Number(it.priceReseller) : price;
     const priceProReseller = it.priceProReseller !== undefined && it.priceProReseller !== '' && it.priceProReseller !== null ? Number(it.priceProReseller) : priceReseller;
-    const label = `${row} ${duration}`.trim();
-    if (!pid || !row || !duration) return res.status(400).json({ success: false, error: `Item #${i + 1}: pid, name and validity are required` });
     if (!(price > 0) || !(priceReseller > 0) || !(priceProReseller > 0)) {
-      return res.status(400).json({ success: false, error: `${label} (pid ${pid}): enter a price greater than 0 (user, reseller and pro reseller)` });
+      return res.status(400).json({ success: false, error: `${label} (id ${apiId}): enter a price greater than 0` });
     }
-    const key = `${pid}|${normDuration(duration)}`;
-    if (have.has(key)) { skipped.push({ pid, name: row, duration, reason: 'already added' }); continue; }
-    have.add(key);
+    if (ctx.haveApiIds.has(apiId)) { skipped.push({ apiId, name: row, duration, reason: 'already added' }); continue; }
+
+    // one store pid per product line: admin's value > pid already used by that line > next free nkNNN
+    const rk = rowKey(row);
+    if (!groupPid[rk]) {
+      const wanted = String(it.groupPid || '').trim();
+      groupPid[rk] = wanted || ctx.rowPids[rk] || `nk${nextNk++}`;
+    }
+    const pid = groupPid[rk];
+    if (!/^[A-Za-z0-9_\-]{1,30}$/.test(pid)) return res.status(400).json({ success: false, error: `${row}: pid "${pid}" may only use letters, numbers, - and _ (max 30)` });
+
+    const labelKey = `${pid}|${normDuration(duration)}`;
+    if (usedLabels.has(labelKey)) return res.status(400).json({ success: false, error: `${row}: two products have the same validity "${duration}" — each duration of one product must be different` });
+    usedLabels.add(labelKey);
+    const clash = findLabelConflict(await loadPidProducts(pid), pid, duration);
+    if (clash) { skipped.push({ apiId, name: row, duration, reason: `pid ${pid} already has "${apiLabel(clash)}"` }); continue; }
 
     const sku = `custom_${pid}_${i + 1}_${Date.now().toString(36)}`;
     const product = {
-      pid, row, name: label, duration, price, priceReseller, priceProReseller, image, tags, createdAt: Date.now(),
-      source: 'xettryx', ...(Number(it.cost) > 0 ? { apiCost: Number(it.cost) } : {}),
-      ...(apiDuration ? { apiDuration } : {}), ...(downloadLink ? { downloadLink } : {}),
+      pid, apiProductId: apiId, row, name: label, duration, apiDuration: duration,
+      price, priceReseller, priceProReseller, image, tags, createdAt: Date.now(), source: 'xettryx',
+      ...(Number(it.cost) > 0 ? { apiCost: Number(it.cost) } : {}),
+      ...(downloadLink ? { downloadLink } : {}),
     };
     batch.set(db().collection('customProducts').doc(sku), product);
     created.push({ sku, ...product });
@@ -599,7 +635,7 @@ router.post('/products/:sku/edit', asyncHandler(async (req, res) => {
   // src by SRT X CHEATS. Copy right SRT X CHEATS
   const sku = String(req.params.sku || '').trim();
   const fields = {};
-  for (const key of ['image', 'name', 'duration', 'pid']) {
+  for (const key of ['image', 'name', 'duration', 'pid', 'apiProductId']) {
     if (req.body?.[key] !== undefined) {
       const v = String(req.body[key]).trim();
       // src by SRT X CHEATS. Copy right SRT X CHEATS
